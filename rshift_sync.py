@@ -254,18 +254,24 @@ def parse_staff_month(html, year, month, staff_name):
 
     # 個別のシフト変更。対象日の既存勤務を除去してから指定内容に置き換える。
     manual_overrides = {
-        date(2026, 11, 20): ("春日井中央応援", "春日井中央", "10:00", "20:00"),
-        date(2026, 11, 22): ("ことぶき店応援", "ことぶき店", "10:00", "19:00"),
-        date(2026, 11, 23): ("高蔵寺店応援", "高蔵寺店", "09:45", "21:00"),
-        date(2026, 11, 29): ("高蔵寺店応援", "高蔵寺店", "09:45", "21:00"),
+        date(2026, 11, 20): [("春日井中央応援", "春日井中央", "10:00", "20:00")],
+        date(2026, 11, 22): [("ことぶき店応援", "ことぶき店", "10:00", "19:00")],
+        date(2026, 11, 23): [("高蔵寺店応援", "高蔵寺店", "09:45", "21:00")],
+        date(2026, 11, 29): [("高蔵寺店応援", "高蔵寺店", "09:45", "21:00")],
+        # 12/26はことぶき店→六軒屋店の2店舗勤務。
+        date(2026, 12, 26): [
+            ("ことぶき店勤務", "ことぶき店", "10:00", "14:00"),
+            ("六軒屋店勤務", "六軒屋店", "16:00", "21:00"),
+        ],
     }
-    for override_date, (summary, shop, start_time, end_time) in manual_overrides.items():
+    for override_date, day_overrides in manual_overrides.items():
         if override_date.year == year and override_date.month == month:
             shifts = [item for item in shifts if item[0].date() != override_date]
-            shift = make_shift(override_date, [start_time, end_time])
-            if not shift:
-                raise RuntimeError(f"個別変更シフトの時刻を設定できませんでした: {override_date.isoformat()}")
-            shifts.append((shift[0], shift[1], summary, shop, True))
+            for summary, shop, start_time, end_time in day_overrides:
+                shift = make_shift(override_date, [start_time, end_time])
+                if not shift:
+                    raise RuntimeError(f"個別変更シフトの時刻を設定できませんでした: {override_date.isoformat()} {shop}")
+                shifts.append((shift[0], shift[1], summary, shop, True))
 
     return sorted(shifts, key=lambda item: item[0])
 
@@ -392,32 +398,50 @@ def home_coordinates():
 
 
 def add_travel_events(cal, shifts):
-    origin = home_coordinates()
+    home = home_coordinates()
     unknown_shops = []
+    previous_by_day = {}
 
-    for start, end, summary, location, is_help in shifts:
+    for start, end, summary, location, is_help in sorted(shifts, key=lambda item: item[0]):
         destination_name = location if is_help and location else NORMAL_WORKPLACE
         destination = get_shop_coordinates(destination_name)
         if not destination:
             unknown_shops.append(destination_name)
             continue
+
+        # 同じ日に複数店舗へ出勤する場合、2店舗目以降は直前の勤務店舗を出発地にする。
+        previous = previous_by_day.get(start.date())
+        if previous and previous[0] <= start:
+            origin_name, origin = previous[1], previous[2]
+            travel_summary = "店舗間移動"
+        else:
+            origin_name, origin = "自宅", home
+            travel_summary = "出勤移動"
+
         try:
             minutes = route_minutes(origin, destination)
         except requests.RequestException as exc:
-            raise RuntimeError(f"{destination_name}までの移動時間を取得できませんでした: {exc}") from exc
+            raise RuntimeError(f"{origin_name}から{destination_name}までの移動時間を取得できませんでした: {exc}") from exc
         if minutes is None:
-            raise RuntimeError(f"{destination_name}までのルートが見つからないため、移動時間を算出できませんでした")
+            raise RuntimeError(f"{origin_name}から{destination_name}までのルートが見つからないため、移動時間を算出できませんでした")
 
         total_minutes = minutes + TRAVEL_BUFFER_MINUTES
         departure = start - timedelta(minutes=total_minutes)
+        if previous and previous[0] <= start and departure < previous[0]:
+            raise RuntimeError(
+                f"{origin_name}から{destination_name}への移動時間（予備時間込み）が前の勤務終了時刻を超えます: "
+                f"{start.date().isoformat()} {origin_name}終了 {previous[0].strftime('%H:%M')} / "
+                f"{destination_name}開始 {start.strftime('%H:%M')}"
+            )
+
         event = Event()
-        uid_source = f"travel|{departure.isoformat()}|{start.isoformat()}|{destination_name}|{minutes}|{TRAVEL_BUFFER_MINUTES}"
+        uid_source = f"travel|{departure.isoformat()}|{start.isoformat()}|{origin_name}|{destination_name}|{minutes}|{TRAVEL_BUFFER_MINUTES}"
         event.add("uid", hashlib.sha256(uid_source.encode()).hexdigest() + "@r-shift-sync")
-        event.add("summary", "出勤移動")
+        event.add("summary", travel_summary)
         event.add("dtstart", departure)
         event.add("dtend", start)
-        event.add("location", destination_name)
-        event.add("X-RSHIFT-ORIGIN", "自宅")
+        event.add("location", f"{origin_name} → {destination_name}")
+        event.add("X-RSHIFT-ORIGIN", origin_name)
         event.add("X-RSHIFT-DESTINATION", destination_name)
         event.add("X-RSHIFT-TRAVEL-MINUTES", str(minutes))
         event.add("X-RSHIFT-TRAVEL-BUFFER-MINUTES", str(TRAVEL_BUFFER_MINUTES))
@@ -425,10 +449,12 @@ def add_travel_events(cal, shifts):
         event.add("dtstamp", datetime.now(timezone.utc))
         cal.add_component(event)
 
+        previous_by_day[start.date()] = (end, destination_name, destination)
+
     if unknown_shops:
         shops = "、".join(dict.fromkeys(unknown_shops))
         raise RuntimeError(
-            f"応援先店舗の住所を特定できないため、移動時間を算出できませんでした: {shops}。"
+            f"勤務先店舗の住所を特定できないため、移動時間を算出できませんでした: {shops}。"
             "店舗住所を教えていただければ登録します。"
         )
 
