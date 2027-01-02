@@ -372,7 +372,7 @@ def get_shop_coordinates(shop):
     if shop in known_addresses:
         # 郵便番号記号や表記ゆれを除いた住所も検索し、住所検索サービス間の差を吸収する。
         address = known_addresses[shop]
-        clean_address = re.sub(r"^〒?\\d{3}-?\\d{4}\\s*", "", address)
+        clean_address = re.sub(r"^〒?\d{3}-?\d{4}\s*", "", address)
         queries.extend([
             clean_address,
             clean_address.replace("丁目", "-").replace("番地", "-").replace(" ", ""),
