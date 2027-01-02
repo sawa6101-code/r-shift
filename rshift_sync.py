@@ -277,41 +277,72 @@ def parse_staff_month(html, year, month, staff_name):
 
 
 def geocode(query):
-    """Nominatimを利用したジオコード。結果を実行中キャッシュし、最低1秒間隔を守る。"""
+    """複数の住所検索サービスを順に試す。単一サービスの障害・無応答で同期全体を止めない。"""
     global LAST_GEOCODE_REQUEST
     if query in GEOCODE_CACHE:
         return GEOCODE_CACHE[query]
 
-    wait = 1.05 - (time.monotonic() - LAST_GEOCODE_REQUEST)
-    if wait > 0:
-        time.sleep(wait)
-
-    response = requests.get(
-        NOMINATIM_URL,
-        params={"q": query, "format": "json", "limit": 1, "countrycodes": "jp"},
-        headers={"User-Agent": "r-shift-sync/1.1 (GitHub Actions)"},
-        timeout=30,
-    )
-    LAST_GEOCODE_REQUEST = time.monotonic()
-    response.raise_for_status()
-    results = response.json()
+    headers = {"User-Agent": "r-shift-sync/1.2 (GitHub Actions)"}
     coords = None
-    if results:
-        coords = (float(results[0]["lon"]), float(results[0]["lat"]))
-    else:
-        # Nominatimで日本の番地が解決できない場合は国土地理院の住所検索をフォールバックに使用。
-        gsi = requests.get(
-            "https://msearch.gsi.go.jp/address-search/AddressSearch",
-            params={"q": query},
-            headers={"User-Agent": "r-shift-sync/1.1 (GitHub Actions)"},
-            timeout=30,
+
+    # 1) Nominatim。利用規約に従いリクエスト間隔を1秒以上空ける。
+    try:
+        wait = 1.05 - (time.monotonic() - LAST_GEOCODE_REQUEST)
+        if wait > 0:
+            time.sleep(wait)
+        response = requests.get(
+            NOMINATIM_URL,
+            params={"q": query, "format": "json", "limit": 1, "countrycodes": "jp"},
+            headers=headers,
+            timeout=20,
         )
-        if gsi.ok:
+        LAST_GEOCODE_REQUEST = time.monotonic()
+        response.raise_for_status()
+        results = response.json()
+        if results:
+            coords = (float(results[0]["lon"]), float(results[0]["lat"]))
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        print(f"Nominatim検索失敗。次のサービスへ切替: {query} ({exc})")
+
+    # 2) Photon。Nominatimが無応答・該当なしの場合の独立した代替サービス。
+    if coords is None:
+        try:
+            photon = requests.get(
+                "https://photon.komoot.io/api/",
+                params={"q": query, "limit": 1, "lang": "ja"},
+                headers=headers,
+                timeout=20,
+            )
+            photon.raise_for_status()
+            features = photon.json().get("features", [])
+            if features:
+                lon, lat = features[0]["geometry"]["coordinates"][:2]
+                coords = (float(lon), float(lat))
+        except (requests.RequestException, ValueError, KeyError, TypeError, IndexError) as exc:
+            print(f"Photon検索失敗。次のサービスへ切替: {query} ({exc})")
+
+    # 3) 国土地理院。住所検索専用の最終フォールバック。
+    if coords is None:
+        try:
+            gsi = requests.get(
+                "https://msearch.gsi.go.jp/address-search/AddressSearch",
+                params={"q": query},
+                headers=headers,
+                timeout=20,
+            )
+            gsi.raise_for_status()
             gsi_results = gsi.json()
             if gsi_results:
                 lon, lat = gsi_results[0]["geometry"]["coordinates"][:2]
                 coords = (float(lon), float(lat))
+        except (requests.RequestException, ValueError, KeyError, TypeError, IndexError) as exc:
+            print(f"国土地理院検索失敗: {query} ({exc})")
+
     GEOCODE_CACHE[query] = coords
+    if coords is None:
+        print(f"住所検索結果なし: {query}")
+    else:
+        print(f"住所検索成功: {query} -> {coords[1]:.6f}, {coords[0]:.6f}")
     return coords
 
 
@@ -339,10 +370,15 @@ def get_shop_coordinates(shop):
     }
     queries = []
     if shop in known_addresses:
-        # 番地そのものを最優先し、店舗名を付加した検索で別地点を拾わないようにする。
-        queries.append(known_addresses[shop])
-        queries.append(known_addresses[shop].replace("丁目", "-").replace("番地", "-").replace(" ", ""))
-        queries.append(f"スギ薬局 {shop} {known_addresses[shop]}")
+        # 郵便番号記号や表記ゆれを除いた住所も検索し、住所検索サービス間の差を吸収する。
+        address = known_addresses[shop]
+        clean_address = re.sub(r"^〒?\\d{3}-?\\d{4}\\s*", "", address)
+        queries.extend([
+            clean_address,
+            clean_address.replace("丁目", "-").replace("番地", "-").replace(" ", ""),
+            f"スギ薬局 {shop} {clean_address}",
+            f"{shop} 愛知県春日井市",
+        ])
     queries += aliases.get(shop, [])
     queries += [
         f"スギ薬局 {shop} 愛知県春日井市",
