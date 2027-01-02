@@ -182,24 +182,49 @@ def normalize_shop_name(text):
 
 
 def extract_help_shop(node):
-    """R-Shiftの応援セルから応援先店舗名を取得する。"""
+    """R-Shiftの応援セルから応援先店舗名を取得する。セル内の複数表示要素を誤連結しない。"""
+    known_names = (
+        "ことぶき店", "六軒屋店", "味美店", "岩成台店",
+        "大手店", "篠木店", "高蔵寺北店", "高蔵寺店",
+        "春日井中央",
+    )
+
+    def canonical_from_text(value):
+        value = normalize_shop_name(value or "")
+        if not value:
+            return None
+        matches = [name for name in known_names if name in value]
+        if len(matches) == 1:
+            return matches[0]
+        if value in known_names:
+            return value
+        return None
+
+    # 店舗名専用要素・属性を優先する。
     for shop_node in node.select(".help_shop"):
-        text = normalize_shop_name(shop_node.get_text(" ", strip=True))
-        if text:
-            return text
         for attr in ("data-shop-name", "data-store-name", "title", "aria-label"):
-            value = normalize_shop_name(shop_node.get(attr, ""))
+            value = canonical_from_text(shop_node.get(attr, ""))
             if value:
                 return value
-    for attr in ("data-shop-name", "data-store-name", "data-help-shop", "title", "aria-label"):
-        value = normalize_shop_name(node.get(attr, ""))
+        value = canonical_from_text(shop_node.get_text(" ", strip=True))
         if value:
             return value
+
+    for attr in ("data-shop-name", "data-store-name", "data-help-shop", "title", "aria-label"):
+        value = canonical_from_text(node.get(attr, ""))
+        if value:
+            return value
+
+    # セル全体のテキストではなく、個々のテキストノードから単独店舗名を抽出する。
+    for text_node in node.find_all(string=True):
+        value = canonical_from_text(str(text_node))
+        if value:
+            return value
+
     text = node.get_text(" ", strip=True)
     text = TIME_RE.sub(" ", text)
     text = text.replace("応援", " ")
-    return normalize_shop_name(text)
-
+    return canonical_from_text(text)
 
 def parse_staff_month(html, year, month, staff_name):
     soup = BeautifulSoup(html, "html.parser")
